@@ -1,0 +1,29 @@
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+/**
+ * What CBX likes to know of an account: the language the person reads, their time zone, when they last
+ * signed in, and whether the account is kept from signing in. Name the columns in `user_columns` of config/cbx.php; leave one out here that the table has already,
+ * and name that one there instead.
+ */
+return new class () extends Migration {
+    public function up(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->string('language', 12)->nullable();
+            $table->string('timezone', 64)->nullable();
+            $table->timestamp('last_sign_in_at')->nullable();
+            $table->boolean('is_blocked')->default(false);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->dropColumn(['language', 'timezone', 'last_sign_in_at', 'is_blocked']);
+        });
+    }
+};
