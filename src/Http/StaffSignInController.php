@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Rovexo\CbxLaravel\Http;
 
 use ConfigboxRateLimitHelper;
+use ConfigboxWebAuthn;
 use ConfigboxSignInLockout;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -26,6 +27,7 @@ use Rovexo\CbxCore\Framework\Platform\BackOfficeUsers;
 use Rovexo\CbxCore\Framework\Platform\HostSettings;
 use Rovexo\CbxCore\Framework\Platform\HostUsers;
 use Rovexo\CbxCore\Framework\Platform\Languages;
+use Rovexo\CbxCore\Framework\Platform\Urls;
 use Rovexo\CbxCore\Framework\Session\Session;
 use Rovexo\CbxLaravel\Runner;
 use Rovexo\CbxLaravel\Support\Value;
@@ -83,10 +85,11 @@ class StaffSignInController
         $name = \trim(Value::text($request->input('username', '')));
         $password = Value::text($request->input('password', ''));
         $accountId = $this->getStaffAccountId($name);
+        $before = $this->users()->getUserId();
 
         $outcome = ($accountId > 0 && $password !== '') ? $this->passwords()->attempt($name, $password) : $this->refuse($password);
 
-        if ($outcome === PasswordSignIns::OK) {
+        if ($outcome === PasswordSignIns::OK || $this->hasSignedIn($accountId, $before)) {
             return $this->runner->finishResponse(redirect()->to($this->getReturnAddress($request)));
         }
 
@@ -134,8 +137,9 @@ class StaffSignInController
         $accountId = Value::int($pending['platformUserId']);
         $completion = Cbx::get(SignInCompletion::class);
         \assert($completion instanceof SignInCompletion);
+        $before = $this->users()->getUserId();
 
-        if (!$completion->completePending(true)) {
+        if (!$completion->completePending(true) && !$this->hasSignedIn($accountId, $before)) {
             return $this->getPage($request, 'password', ['message' => KText::_('HOST_SIGNIN_WRONG', 'The e-mail address or the password is not right.')], 401);
         }
 
@@ -144,8 +148,8 @@ class StaffSignInController
 
     /**
      * The passkey's question for the browser, as JSON {options}: for the second step of the sign-in that waits, or,
-     * with a username, for signing in with the passkey alone. One answer whether the name is unknown, is no staff
-     * or has no passkey.
+     * with a username, for signing in with the passkey alone. With a username every name gets the same kind of
+     * answer, a question with credential ids (getQuestionFor()); passkey() checks what the browser answers.
      */
     public function passkeyOptions(Request $request): JsonResponse
     {
@@ -171,14 +175,18 @@ class StaffSignInController
             return $this->json(['message' => KText::_('LOGIN_PASSKEY_ENTER_EMAIL', 'Enter your e-mail address first, then choose to sign in with a passkey.')], 422);
         }
 
-        $accountId = $this->getStaffAccountId($name);
-        $options = ($accountId > 0) ? $this->getPasskeyOptions($accountId) : '';
-
-        if ($options === '') {
-            return $this->json(['message' => KText::_('LOGIN_PASSKEY_NONE', 'There is no passkey for this e-mail address. Please sign in with your password.')], 404);
+        if (!$this->hasPasskeys()) {
+            return $this->json(['message' => KText::_('LOGIN_PASSKEY_NOT_AVAILABLE', 'Signing in with a passkey is not available here.')], 404);
         }
 
-        $session->set(PendingSignIns::PASSKEY_SESSION_KEY, ['platformUserId' => (string) $accountId, 'cbUserId' => 0, 'expires' => \time() + PendingSignIns::SECONDS]);
+        $accountId = $this->getStaffAccountId($name);
+        $options = $this->getQuestionFor($name, $accountId);
+        $session->set(PendingSignIns::PASSKEY_SESSION_KEY, [
+            'platformUserId' => (string) $accountId,
+            'cbUserId' => 0,
+            'name' => \hash('sha256', \mb_strtolower($name)),
+            'expires' => \time() + PendingSignIns::SECONDS,
+        ]);
 
         return $this->json(['options' => $options], 200);
     }
@@ -194,19 +202,19 @@ class StaffSignInController
         $started = $session->get(PendingSignIns::PASSKEY_SESSION_KEY);
         $session->delete(PendingSignIns::PASSKEY_SESSION_KEY);
 
-        if (!\is_array($started) || empty($started['platformUserId']) || Value::int($started['expires'] ?? 0) < \time()) {
+        if (!\is_array($started) || !isset($started['platformUserId']) || Value::int($started['expires'] ?? 0) < \time()) {
             return $this->getPage($request, 'password', ['message' => KText::_('LOGIN_PASSKEY_EXPIRED', 'The passkey sign-in took too long. Please try again.'), 'messageKind' => 'warning'], 401);
         }
 
         $accountId = Value::int($started['platformUserId']);
         $response = Value::text($request->input('response', ''));
-        $limit = ConfigboxRateLimitHelper::hit('signin_second_step', 'account:' . $accountId);
+        $limit = ConfigboxRateLimitHelper::hit('signin_second_step', ($accountId > 0) ? 'account:' . $accountId : 'name:' . Value::text($started['name'] ?? ''));
         $factors = Cbx::get(HostFactors::class);
         $completion = Cbx::get(SignInCompletion::class);
         $suspended = Cbx::get(SuspendedAccounts::class);
         \assert($factors instanceof HostFactors && $completion instanceof SignInCompletion && $suspended instanceof SuspendedAccounts);
 
-        if (empty($limit['allowed']) || $this->staff()->isPlatformBackOfficeUser($accountId) !== true || !$factors->checkPasskey($accountId, $response)) {
+        if (empty($limit['allowed']) || $accountId <= 0 || $this->staff()->isPlatformBackOfficeUser($accountId) !== true || !$factors->checkPasskey($accountId, $response)) {
             return $this->getPage($request, 'password', ['message' => KText::_('LOGIN_PASSKEY_FAILED', 'The passkey was not accepted. Please try again or sign in with your password.')], 401);
         }
 
@@ -215,8 +223,9 @@ class StaffSignInController
         }
 
         $this->pending()->clear();
+        $before = $this->users()->getUserId();
 
-        if (!$completion->complete($accountId, 0, false, true)) {
+        if (!$completion->complete($accountId, 0, false, true) && !$this->hasSignedIn($accountId, $before)) {
             return $this->getPage($request, 'password', ['message' => KText::_('HOST_SIGNIN_WRONG', 'The e-mail address or the password is not right.')], 401);
         }
 
@@ -283,6 +292,74 @@ class StaffSignInController
     }
 
     /**
+     * Whether the host keeps passkeys at all.
+     */
+    protected function hasPasskeys(): bool
+    {
+        if (!Cbx::container()->has(AccountSecurity::class)) {
+            return false;
+        }
+
+        $factors = Cbx::get(HostFactors::class);
+        \assert($factors instanceof HostFactors);
+
+        return $factors->getSupport()['passkeys'];
+    }
+
+    /**
+     * The passkey's question for a name, with the same fields for every name: with the ids of the account's passkeys,
+     * and where there is none (or no account: 0) with ids made for the name, as the WebAuthn specification describes it.
+     */
+    protected function getQuestionFor(string $name, int $accountId): string
+    {
+        $options = ($accountId > 0) ? \json_decode($this->getPasskeyOptions($accountId), true) : null;
+        $challenge = '';
+        $ids = [];
+        if (\is_array($options)) {
+            $challenge = ConfigboxWebAuthn::base64Decode(Value::text($options['challenge'] ?? ''));
+            foreach ((array) ($options['allowCredentials'] ?? []) as $credential) {
+                $ids[] = ConfigboxWebAuthn::base64Decode(Value::text(\is_array($credential) ? ($credential['id'] ?? '') : ''));
+            }
+        }
+
+        return \json_encode(ConfigboxWebAuthn::getRequestOptions(
+            ($challenge !== '') ? $challenge : ConfigboxWebAuthn::newChallenge(),
+            $this->getPasskeySite(),
+            ($ids !== []) ? $ids : $this->makeCredentialIds($name),
+        ), JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * @return list<string> One or two ids (bytes) as passkeys have them, always the same ones for a name
+     */
+    protected function makeCredentialIds(string $name): array
+    {
+        $key = Value::text(config('app.key'));
+        $text = 'cbx-passkey-question:' . \mb_strtolower(\trim($name));
+        $seed = \hash_hmac('sha256', $text, $key, true);
+        $lengths = [16, 20, 32, 32, 48, 64];
+        $ids = [];
+
+        for ($number = 0; $number < ((\ord($seed[0]) < 52) ? 2 : 1); $number++) {
+            $bytes = \hash_hmac('sha512', $text . ':' . $number, $key, true);
+            $ids[] = \substr($bytes, 0, $lengths[\ord($seed[$number + 1]) % \count($lengths)]);
+        }
+
+        return $ids;
+    }
+
+    /**
+     * The name of the site the passkeys belong to: the host of the application's address.
+     */
+    protected function getPasskeySite(): string
+    {
+        $urls = Cbx::get(Urls::class);
+        \assert($urls instanceof Urls);
+
+        return \strtolower((string) \parse_url($urls->getUrlBase(), PHP_URL_HOST));
+    }
+
+    /**
      * The account of a name when it works in the back office, else 0.
      */
     protected function getStaffAccountId(string $name): int
@@ -333,6 +410,17 @@ class StaffSignInController
         }
 
         return [KText::_('HOST_SIGNIN_WRONG', 'The e-mail address or the password is not right.'), 401, 'error'];
+    }
+
+    /**
+     * Whether this request has signed the account in at the application. CBX calls a sign-in complete once the
+     * session has a customer record too; staff the store keeps without one work in the back office all the same.
+     *
+     * @param int $before The account that was signed in before the check; 0 for nobody
+     */
+    protected function hasSignedIn(int $accountId, int $before): bool
+    {
+        return $accountId > 0 && $before !== $accountId && $this->users()->getUserId() === $accountId;
     }
 
     /**

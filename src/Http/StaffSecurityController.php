@@ -98,12 +98,10 @@ class StaffSecurityController
     protected function changePassword(Request $request, int $accountId): Response
     {
         $users = $this->users();
-        $current = Value::text($request->input('current_password', ''));
         $new = Value::text($request->input('new_password', ''));
 
-        $limit = ConfigboxRateLimitHelper::hit('signin');
-        if (!$limit['allowed'] || $current === '' || $users->authenticateAccount($accountId, $current) !== true) {
-            return $this->getPage($request, $accountId, ['problem' => ['at' => 'password', 'text' => KText::_('ACCOUNT_SECURITY_PASSWORD_CURRENT_WRONG', 'Your current password is not right.')]], 422);
+        if (!$this->isCurrentPasswordGiven($request, $accountId)) {
+            return $this->askPasswordAgain($request, $accountId, 'password');
         }
 
         $problem = ($new === '') ? KText::_('Please enter a new password.') : ConfigboxPasswordRules::getProblem($new, $this->getEmailOf($accountId));
@@ -118,6 +116,31 @@ class StaffSecurityController
         $this->note($accountId, 'changed their password');
 
         return $this->goBack(KText::_('ACCOUNT_SECURITY_PASSWORD_CHANGED', 'Your password is changed.'));
+    }
+
+    /**
+     * Whether the form brought the account's present password (field current_password). Each asking counts towards the
+     * limit of sign-ins. A host whose staff confirm themselves another way overwrites this and the view
+     * `cbx::security.current-password`.
+     */
+    protected function isCurrentPasswordGiven(Request $request, int $accountId): bool
+    {
+        $password = Value::text($request->input('current_password', ''));
+        $limit = ConfigboxRateLimitHelper::hit('signin');
+
+        return !empty($limit['allowed']) && $password !== '' && $this->users()->authenticateAccount($accountId, $password) === true;
+    }
+
+    /**
+     * The page again, with the sentence about the password at the form's section.
+     *
+     * @param string $asked Which of the small forms is open: 'codes', a factor's id, '' for none
+     */
+    protected function askPasswordAgain(Request $request, int $accountId, string $at, string $asked = ''): Response
+    {
+        $text = KText::_('ACCOUNT_SECURITY_PASSWORD_CURRENT_WRONG', 'Your current password is not right.');
+
+        return $this->getPage($request, $accountId, ['problem' => ['at' => $at, 'text' => $text], 'asked' => $asked], 422);
     }
 
     /**
@@ -179,9 +202,14 @@ class StaffSecurityController
 
     /**
      * New backup codes; the ones before stop working. The answer is the page with the codes, shown this once.
+     * Field: current_password.
      */
     protected function makeBackupCodes(Request $request, int $accountId): Response
     {
+        if (!$this->isCurrentPasswordGiven($request, $accountId)) {
+            return $this->askPasswordAgain($request, $accountId, 'codes', 'codes');
+        }
+
         $security = $this->security();
         if ($security === null || !$this->isProtected($this->getFactors($accountId))) {
             return $this->getPage($request, $accountId, ['problem' => ['at' => 'codes', 'text' => KText::_('ACCOUNT_SECURITY_BACKUP_NEEDS_ONE', 'Backup codes come with an authenticator app or a passkey. Please set one up first.')]], 422);
@@ -194,7 +222,7 @@ class StaffSecurityController
     }
 
     /**
-     * Removes an app or a passkey. Field: factor_id.
+     * Removes an app or a passkey. Fields: factor_id, current_password.
      */
     protected function removeFactor(Request $request, int $accountId): Response
     {
@@ -207,6 +235,9 @@ class StaffSecurityController
             $target = ($factor['id'] === $factorId) ? $factor : $target;
         }
 
+        if (!$this->isCurrentPasswordGiven($request, $accountId)) {
+            return $this->askPasswordAgain($request, $accountId, (($target['kind'] ?? '') === 'passkey') ? 'passkeys' : 'app', $factorId);
+        }
         if ($security === null || $target === null || $target['kind'] === 'backup_codes') {
             return $this->goBack(KText::_('ACCOUNT_SECURITY_FACTOR_GONE', 'This was removed already. Please reload the page.'), 'error');
         }
@@ -319,7 +350,8 @@ class StaffSecurityController
      * The page, in the back office's frame.
      *
      * @param array<string, mixed> $data problem and done {at, text}: what a form answered, shown at its section;
-     *        setup {secret, uri, qr}: an app's set-up that waits for its code; codes: backup codes to show this once
+     *        setup {secret, uri, qr}: an app's set-up that waits for its code; codes: backup codes to show this once;
+     *        asked: the small form that is open ('codes' or a factor's id)
      */
     protected function getPage(Request $request, int $accountId, array $data = [], int $status = 200): Response
     {
@@ -337,6 +369,7 @@ class StaffSecurityController
             'done' => ['at' => '', 'text' => ''],
             'setup' => null,
             'codes' => [],
+            'asked' => '',
             'support' => $this->getSupport(),
             'apps' => \array_values(\array_filter($factors, static fn (array $factor): bool => $factor['kind'] === 'authenticator')),
             'passkeys' => \array_values(\array_filter($factors, static fn (array $factor): bool => $factor['kind'] === 'passkey')),

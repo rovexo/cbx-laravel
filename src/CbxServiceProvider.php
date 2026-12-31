@@ -55,7 +55,7 @@ use Rovexo\CbxLaravel\Support\Value;
 class CbxServiceProvider extends ServiceProvider
 {
     /** The version of CBX this package belongs to: the two are released together */
-    public const VERSION = '4.2.0';
+    public const VERSION = '4.2.1';
 
     public function register(): void
     {

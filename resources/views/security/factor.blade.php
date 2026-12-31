@@ -1,6 +1,7 @@
 {{--
     One app or passkey in its list: name, dates, "Remove", and for a passkey "Rename" (rename: true). The forms'
-    fields: factor_id, Laravel's token, and title for the new name.
+    fields: factor_id and Laravel's token, title for the new name, current_password for "Remove". $asked is the
+    factor's id when its "Remove" was answered.
 --}}
 <li class="cbx-host-security-item">
     <div class="cbx-host-security-item-text">
@@ -24,10 +25,18 @@
             </form>
         </details>
         @endif
-        <form method="post" action="{{ route('cbx.staff.security.act', ['action' => 'remove']) }}" data-confirm="{{ KText::_('ACCOUNT_SECURITY_CONFIRM_REMOVE', 'Remove this? You can no longer use it to sign in.') }}">
-            @csrf
-            <input type="hidden" name="factor_id" value="{{ $factor['id'] }}">
-            <button class="cbx-host-button cbx-host-button-small cbx-host-button-danger" type="submit" data-text-busy="{{ KText::_('ACCOUNT_SECURITY_WORKING', 'One moment...') }}">{{ KText::_('ACCOUNT_SECURITY_REMOVE', 'Remove') }}</button>
-        </form>
+        <details class="cbx-host-security-ask" @if ($asked === $factor['id']) open @endif>
+            <summary class="cbx-host-button cbx-host-button-small cbx-host-button-danger">{{ KText::_('ACCOUNT_SECURITY_REMOVE', 'Remove') }}</summary>
+            <form class="cbx-host-security-ask-form" method="post" action="{{ route('cbx.staff.security.act', ['action' => 'remove']) }}">
+                @csrf
+                <input type="hidden" name="factor_id" value="{{ $factor['id'] }}">
+                <p class="cbx-host-security-text">{{ KText::_('ACCOUNT_SECURITY_CONFIRM_REMOVE', 'Remove this? You can no longer use it to sign in.') }}</p>
+                @include('cbx::security.current-password', ['fieldId' => 'cbx-host-security-remove-' . substr(hash('sha256', $factor['id']), 0, 12), 'focus' => $asked === $factor['id']])
+                <div class="cbx-host-security-actions">
+                    <button class="cbx-host-button cbx-host-button-danger" type="submit" data-text-busy="{{ KText::_('ACCOUNT_SECURITY_WORKING', 'One moment...') }}">{{ KText::_('ACCOUNT_SECURITY_REMOVE', 'Remove') }}</button>
+                    <a class="cbx-host-button" href="{{ route('cbx.staff.security') }}">{{ KText::_('ACCOUNT_SECURITY_CANCEL', 'Cancel') }}</a>
+                </div>
+            </form>
+        </details>
     </div>
 </li>
